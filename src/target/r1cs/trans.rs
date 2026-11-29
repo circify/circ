@@ -762,6 +762,21 @@ impl<'cfg> ToR1cs<'cfg> {
                     Op::PfToBv(nbits) => {
                         let lc = self.get_pf(&bv.cs()[0]).clone();
                         let bits = self.bitify("pf2bv", &lc, *nbits, false);
+                        let mod_bits = self.field.modulus().significant_bits() as usize;
+                        if *nbits >= mod_bits {
+                            let p_bits = (0..mod_bits)
+                                .map(|i| {
+                                    self.zero.clone()
+                                        + self.field.modulus().get_bit(i as u32) as isize
+                                })
+                                .collect();
+                            let in_range =
+                                self.bv_bitwise_greater(p_bits, bits[..mod_bits].to_vec(), true);
+                            self.assert_zero(in_range - 1);
+                            for bit in &bits[mod_bits..] {
+                                self.assert_zero(bit.clone());
+                            }
+                        }
                         self.set_bv_bits(bv.clone(), bits);
                     }
                     Op::BoolToBv => {
@@ -1517,6 +1532,63 @@ pub mod test {
         crate::ir::opt::tuple::eliminate_tuples(&mut cs);
         let r1cs = to_r1cs_mod17(cs);
         r1cs.check_all(&values);
+    }
+
+    #[test]
+    fn pf2bv_canonical_mod17() {
+        // Mod 17 has significant_bits(17) == 5, so 3 + 17 = 20 fits in 5 bits.
+        // Verify that canonical values (0, 3, 16) satisfy PfToBv(5) and PfToBv(6),
+        // and that a non-canonical 5-bit encoding of 3 + 17 = 20 is rejected.
+        let cs = text::parse_computation(
+            b"
+            (computation
+                (metadata (parties P) (inputs (x (mod 17))) (commitments))
+                (precompute () () (#t ))
+                (and
+                    (bvuge ((pf2bv 5) x) #b01010)
+                )
+            )
+        ",
+        );
+        let r1cs = to_r1cs_mod17(cs);
+        // Honest x = 10 and x = 16 satisfy x >= 10.
+        for x in [10u32, 16u32] {
+            let values = text::parse_value_map(format!("(let ((x #f{x}m17)) false)").as_bytes());
+            r1cs.check_all(&values);
+        }
+        // Check that PfToBv(6) also accepts canonical values (high bit is 0).
+        let cs6 = text::parse_computation(
+            b"
+            (computation
+                (metadata (parties P) (inputs (x (mod 17))) (commitments))
+                (precompute () () (#t ))
+                (= ((pf2bv 6) x) #b000011)
+            )
+        ",
+        );
+        let r1cs6 = to_r1cs_mod17(cs6);
+        let v3 = text::parse_value_map(b"(let ((x #f3m17)) false)");
+        r1cs6.check_all(&v3);
+
+        // Forged witness for x = 3 using the non-canonical 5-bit expansion 3 + 17 = 20 (0b10100):
+        // replace (pf2bv 5) x with #b10100 in witness terms while keeping the R1CS constraints
+        // unchanged. Without the canonical < p check, every constraint would pass (since 20 == 3
+        // mod 17 and 20 >= 10); with the fix, check_all must reject the forged assignment.
+        let mut forged_r1cs = r1cs.clone();
+        let x_var = var("x".to_owned(), Sort::Field(FieldT::from(Integer::from(17))));
+        let mut subs: TermMap<Term> = TermMap::default();
+        subs.insert(term![Op::PfToBv(5); x_var], bv_lit(20, 5));
+        for term in forged_r1cs.terms.values_mut() {
+            *term = extras::substitute(term, subs.clone());
+        }
+        let v3 = text::parse_value_map(b"(let ((x #f3m17)) false)");
+        let violated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            forged_r1cs.check_all(&v3);
+        }));
+        assert!(
+            violated.is_err(),
+            "non-canonical pf2bv decomposition (x + p) must be rejected"
+        );
     }
 
     fn add_test_instance(args: &[u64], res: u64, bits: usize) {
