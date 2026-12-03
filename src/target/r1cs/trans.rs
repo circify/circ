@@ -643,6 +643,42 @@ impl<'cfg> ToR1cs<'cfg> {
         acc
     }
 
+    /// Treating `bits` as an unsigned bit-vector (with LSB at index 0), constrain it to be at
+    /// most the constant `c`.
+    ///
+    /// Costs two constraints per run of 0s in `c`, one of them linear.
+    fn assert_bits_le_const(&mut self, bits: &[TermLc], c: &Integer) {
+        assert!(self.r1cs.modulus() > &bits.len());
+        // missed: # bits so far that are 0 where c is 1
+        // bits > c iff, at the top differing bit, c is 0, the bit is 1, and missed == 0
+        // so, for each run of 0s in c: missed == 0 -> zeros == 0
+        // i.e., missed * w = zeros, where w = zeros / missed (or 0)
+        let mut missed = self.zero.clone();
+        let mut zeros = self.zero.clone();
+        for i in (0..bits.len()).rev() {
+            if c.get_bit(i as u32) {
+                missed += 1;
+                missed -= &bits[i];
+            } else {
+                zeros += &bits[i];
+                if i == 0 || c.get_bit(i as u32 - 1) {
+                    let zeros = std::mem::replace(&mut zeros, self.zero.clone());
+                    // materialize missed, so that constraints stay sparse
+                    if missed.1.as_const().is_none() {
+                        let m = self.fresh_wit("le_missed", missed.0.clone());
+                        self.assert_zero(m.clone() - &missed);
+                        missed = m;
+                    }
+                    let missed_is_zero = term![Op::Eq; missed.0.clone(), self.zero.0.clone()];
+                    let w_val = term![PF_MUL; zeros.0.clone(), term![PF_RECIP; missed.0.clone()]];
+                    let w_val = term![Op::Ite; missed_is_zero, self.zero.0.clone(), w_val];
+                    let w = self.fresh_wit("le_const", w_val);
+                    self.constraint(missed.1.clone(), w.1, zeros.1);
+                }
+            }
+        }
+    }
+
     /// Shift `x` left by `2^(2^y)`, if bit-valued `c` is true.
     fn const_pow_shift_bv_lit(&mut self, x: &TermLc, y: usize, c: TermLc) -> TermLc {
         let two_to_the_y = 1usize.checked_shl(y as u32).unwrap();
@@ -761,22 +797,16 @@ impl<'cfg> ToR1cs<'cfg> {
                     }
                     Op::PfToBv(nbits) => {
                         let lc = self.get_pf(&bv.cs()[0]).clone();
-                        let bits = self.bitify("pf2bv", &lc, *nbits, false);
-                        let mod_bits = self.field.modulus().significant_bits() as usize;
-                        if *nbits >= mod_bits {
-                            let p_bits = (0..mod_bits)
-                                .map(|i| {
-                                    self.zero.clone()
-                                        + self.field.modulus().get_bit(i as u32) as isize
-                                })
-                                .collect();
-                            let in_range =
-                                self.bv_bitwise_greater(p_bits, bits[..mod_bits].to_vec(), true);
-                            self.assert_zero(in_range - 1);
-                            for bit in &bits[mod_bits..] {
-                                self.assert_zero(bit.clone());
-                            }
-                        }
+                        let field_bits = self.field.modulus().significant_bits() as usize;
+                        let bits = if *nbits < field_bits {
+                            self.bitify("pf2bv", &lc, *nbits, false)
+                        } else {
+                            let mut bits = self.bitify("pf2bv", &lc, field_bits, false);
+                            let max = self.field.modulus().clone() - 1;
+                            self.assert_bits_le_const(&bits, &max);
+                            bits.resize(*nbits, self.zero.clone());
+                            bits
+                        };
                         self.set_bv_bits(bv.clone(), bits);
                     }
                     Op::BoolToBv => {
@@ -1534,61 +1564,91 @@ pub mod test {
         r1cs.check_all(&values);
     }
 
-    #[test]
-    fn pf2bv_canonical_mod17() {
-        // Mod 17 has significant_bits(17) == 5, so 3 + 17 = 20 fits in 5 bits.
-        // Verify that canonical values (0, 3, 16) satisfy PfToBv(5) and PfToBv(6),
-        // and that a non-canonical 5-bit encoding of 3 + 17 = 20 is rejected.
-        let cs = text::parse_computation(
-            b"
-            (computation
-                (metadata (parties P) (inputs (x (mod 17))) (commitments))
-                (precompute () () (#t ))
-                (and
-                    (bvuge ((pf2bv 5) x) #b01010)
-                )
-            )
-        ",
-        );
-        let r1cs = to_r1cs_mod17(cs);
-        // Honest x = 10 and x = 16 satisfy x >= 10.
-        for x in [10u32, 16u32] {
-            let values = text::parse_value_map(format!("(let ((x #f{x}m17)) false)").as_bytes());
-            r1cs.check_all(&values);
-        }
-        // Check that PfToBv(6) also accepts canonical values (high bit is 0).
-        let cs6 = text::parse_computation(
-            b"
-            (computation
-                (metadata (parties P) (inputs (x (mod 17))) (commitments))
-                (precompute () () (#t ))
-                (= ((pf2bv 6) x) #b000011)
-            )
-        ",
-        );
-        let r1cs6 = to_r1cs_mod17(cs6);
-        let v3 = text::parse_value_map(b"(let ((x #f3m17)) false)");
-        r1cs6.check_all(&v3);
+    fn pf2bv_exhaustive(p: u64, n: usize) {
+        let mut opt = crate::cfg::CircOpt::default();
+        opt.field.custom_modulus = p.to_string();
+        let cfg = CircCfg::from(opt);
+        let x = var("x".to_owned(), Sort::Field(cfg.field().clone()));
+        let pf2bv = term![Op::PfToBv(n); x.clone()];
+        let used_vars = std::iter::once("x".to_owned()).collect();
+        let mut conv = ToR1cs::new(&cfg, Default::default(), used_vars);
+        conv.embed_var(&x, VarType::Inst);
+        conv.embed(pf2bv.clone());
+        let x_lc = conv.get_pf(&x).1.clone();
+        let bit_lcs: Vec<Lc> = conv.get_bv_bits(&pf2bv).into_iter().map(|b| b.1).collect();
+        let r1cs = &conv.r1cs;
 
-        // Forged witness for x = 3 using the non-canonical 5-bit expansion 3 + 17 = 20 (0b10100):
-        // replace (pf2bv 5) x with #b10100 in witness terms while keeping the R1CS constraints
-        // unchanged. Without the canonical < p check, every constraint would pass (since 20 == 3
-        // mod 17 and 20 >= 10); with the fix, check_all must reject the forged assignment.
-        let mut forged_r1cs = r1cs.clone();
-        let x_var = var("x".to_owned(), Sort::Field(FieldT::from(Integer::from(17))));
-        let mut subs: TermMap<Term> = TermMap::default();
-        subs.insert(term![Op::PfToBv(5); x_var], bv_lit(20, 5));
-        for term in forged_r1cs.terms.values_mut() {
-            *term = extras::substitute(term, subs.clone());
+        let mut vars: Vec<Var> = r1cs.idx_to_sig.fwd.keys().copied().collect();
+        vars.sort_by_key(|v| v.0);
+        let mut checks = vec![vec![]; vars.len()];
+        for (a, b, c) in &r1cs.constraints {
+            let last = [a, b, c]
+                .iter()
+                .flat_map(|lc| lc.monomials.keys())
+                .map(|v| vars.iter().position(|w| w == v).unwrap())
+                .max();
+            checks[last.unwrap()].push((a, b, c));
         }
-        let v3 = text::parse_value_map(b"(let ((x #f3m17)) false)");
-        let violated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            forged_r1cs.check_all(&v3);
-        }));
-        assert!(
-            violated.is_err(),
-            "non-canonical pf2bv decomposition (x + p) must be rejected"
+        let mut satisfiable = vec![false; p as usize];
+        pf2bv_search(
+            r1cs,
+            &vars,
+            &checks,
+            &mut Default::default(),
+            &mut |values| {
+                let x = r1cs.eval(&x_lc, values).i().to_u64().unwrap();
+                let bits: Vec<u64> = bit_lcs
+                    .iter()
+                    .map(|b| r1cs.eval(b, values).i().to_u64().unwrap())
+                    .collect();
+                assert!(bits.iter().all(|b| *b <= 1));
+                assert_eq!(bits.iter().rev().fold(0, |acc, b| 2 * acc + b), x);
+                satisfiable[x as usize] = true;
+            },
         );
+        for x in 0..p {
+            assert_eq!(
+                satisfiable[x as usize],
+                x < 1 << n,
+                "(pf2bv {}) of {} mod {}",
+                n,
+                x,
+                p
+            );
+        }
+    }
+
+    fn pf2bv_search(
+        r1cs: &R1cs,
+        vars: &[Var],
+        checks: &[Vec<(&Lc, &Lc, &Lc)>],
+        values: &mut HashMap<Var, FieldV>,
+        leaf: &mut dyn FnMut(&HashMap<Var, FieldV>),
+    ) {
+        let k = values.len();
+        if k == vars.len() {
+            return leaf(values);
+        }
+        for v in 0..r1cs.modulus.modulus().to_u64().unwrap() {
+            values.insert(vars[k], r1cs.modulus.new_v(v));
+            if checks[k].iter().all(|(a, b, c)| {
+                r1cs.eval(a, values) * &r1cs.eval(b, values) == r1cs.eval(c, values)
+            }) {
+                pf2bv_search(r1cs, vars, checks, values, leaf);
+            }
+        }
+        values.remove(&vars[k]);
+    }
+
+    #[test]
+    fn pf2bv_exhaustive_small_primes() {
+        // p - 1 in binary: 10, 100, 110, 1010, 1100, 10000, 11100, 11110
+        for p in [3u64, 5, 7, 11, 13, 17, 29, 31] {
+            let field_bits = 64 - p.leading_zeros() as usize;
+            for n in 1..=field_bits + 2 {
+                pf2bv_exhaustive(p, n);
+            }
+        }
     }
 
     fn add_test_instance(args: &[u64], res: u64, bits: usize) {
