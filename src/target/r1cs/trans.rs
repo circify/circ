@@ -643,6 +643,42 @@ impl<'cfg> ToR1cs<'cfg> {
         acc
     }
 
+    /// Treating `bits` as an unsigned bit-vector (with LSB at index 0), constrain it to be at
+    /// most the constant `c`.
+    ///
+    /// Costs two constraints per run of 0s in `c`, one of them linear.
+    fn assert_bits_le_const(&mut self, bits: &[TermLc], c: &Integer) {
+        assert!(self.r1cs.modulus() > &bits.len());
+        // missed: # bits so far that are 0 where c is 1
+        // bits > c iff, at the top differing bit, c is 0, the bit is 1, and missed == 0
+        // so, for each run of 0s in c: missed == 0 -> zeros == 0
+        // i.e., missed * w = zeros, where w = zeros / missed (or 0)
+        let mut missed = self.zero.clone();
+        let mut zeros = self.zero.clone();
+        for i in (0..bits.len()).rev() {
+            if c.get_bit(i as u32) {
+                missed += 1;
+                missed -= &bits[i];
+            } else {
+                zeros += &bits[i];
+                if i == 0 || c.get_bit(i as u32 - 1) {
+                    let zeros = std::mem::replace(&mut zeros, self.zero.clone());
+                    // materialize missed, so that constraints stay sparse
+                    if missed.1.as_const().is_none() {
+                        let m = self.fresh_wit("le_missed", missed.0.clone());
+                        self.assert_zero(m.clone() - &missed);
+                        missed = m;
+                    }
+                    let missed_is_zero = term![Op::Eq; missed.0.clone(), self.zero.0.clone()];
+                    let w_val = term![PF_MUL; zeros.0.clone(), term![PF_RECIP; missed.0.clone()]];
+                    let w_val = term![Op::Ite; missed_is_zero, self.zero.0.clone(), w_val];
+                    let w = self.fresh_wit("le_const", w_val);
+                    self.constraint(missed.1.clone(), w.1, zeros.1);
+                }
+            }
+        }
+    }
+
     /// Shift `x` left by `2^(2^y)`, if bit-valued `c` is true.
     fn const_pow_shift_bv_lit(&mut self, x: &TermLc, y: usize, c: TermLc) -> TermLc {
         let two_to_the_y = 1usize.checked_shl(y as u32).unwrap();
@@ -761,7 +797,16 @@ impl<'cfg> ToR1cs<'cfg> {
                     }
                     Op::PfToBv(nbits) => {
                         let lc = self.get_pf(&bv.cs()[0]).clone();
-                        let bits = self.bitify("pf2bv", &lc, *nbits, false);
+                        let field_bits = self.field.modulus().significant_bits() as usize;
+                        let bits = if *nbits < field_bits {
+                            self.bitify("pf2bv", &lc, *nbits, false)
+                        } else {
+                            let mut bits = self.bitify("pf2bv", &lc, field_bits, false);
+                            let max = self.field.modulus().clone() - 1;
+                            self.assert_bits_le_const(&bits, &max);
+                            bits.resize(*nbits, self.zero.clone());
+                            bits
+                        };
                         self.set_bv_bits(bv.clone(), bits);
                     }
                     Op::BoolToBv => {
@@ -1517,6 +1562,93 @@ pub mod test {
         crate::ir::opt::tuple::eliminate_tuples(&mut cs);
         let r1cs = to_r1cs_mod17(cs);
         r1cs.check_all(&values);
+    }
+
+    fn pf2bv_exhaustive(p: u64, n: usize) {
+        let mut opt = crate::cfg::CircOpt::default();
+        opt.field.custom_modulus = p.to_string();
+        let cfg = CircCfg::from(opt);
+        let x = var("x".to_owned(), Sort::Field(cfg.field().clone()));
+        let pf2bv = term![Op::PfToBv(n); x.clone()];
+        let used_vars = std::iter::once("x".to_owned()).collect();
+        let mut conv = ToR1cs::new(&cfg, Default::default(), used_vars);
+        conv.embed_var(&x, VarType::Inst);
+        conv.embed(pf2bv.clone());
+        let x_lc = conv.get_pf(&x).1.clone();
+        let bit_lcs: Vec<Lc> = conv.get_bv_bits(&pf2bv).into_iter().map(|b| b.1).collect();
+        let r1cs = &conv.r1cs;
+
+        let mut vars: Vec<Var> = r1cs.idx_to_sig.fwd.keys().copied().collect();
+        vars.sort_by_key(|v| v.0);
+        let mut checks = vec![vec![]; vars.len()];
+        for (a, b, c) in &r1cs.constraints {
+            let last = [a, b, c]
+                .iter()
+                .flat_map(|lc| lc.monomials.keys())
+                .map(|v| vars.iter().position(|w| w == v).unwrap())
+                .max();
+            checks[last.unwrap()].push((a, b, c));
+        }
+        let mut satisfiable = vec![false; p as usize];
+        pf2bv_search(
+            r1cs,
+            &vars,
+            &checks,
+            &mut Default::default(),
+            &mut |values| {
+                let x = r1cs.eval(&x_lc, values).i().to_u64().unwrap();
+                let bits: Vec<u64> = bit_lcs
+                    .iter()
+                    .map(|b| r1cs.eval(b, values).i().to_u64().unwrap())
+                    .collect();
+                assert!(bits.iter().all(|b| *b <= 1));
+                assert_eq!(bits.iter().rev().fold(0, |acc, b| 2 * acc + b), x);
+                satisfiable[x as usize] = true;
+            },
+        );
+        for x in 0..p {
+            assert_eq!(
+                satisfiable[x as usize],
+                x < 1 << n,
+                "(pf2bv {}) of {} mod {}",
+                n,
+                x,
+                p
+            );
+        }
+    }
+
+    fn pf2bv_search(
+        r1cs: &R1cs,
+        vars: &[Var],
+        checks: &[Vec<(&Lc, &Lc, &Lc)>],
+        values: &mut HashMap<Var, FieldV>,
+        leaf: &mut dyn FnMut(&HashMap<Var, FieldV>),
+    ) {
+        let k = values.len();
+        if k == vars.len() {
+            return leaf(values);
+        }
+        for v in 0..r1cs.modulus.modulus().to_u64().unwrap() {
+            values.insert(vars[k], r1cs.modulus.new_v(v));
+            if checks[k].iter().all(|(a, b, c)| {
+                r1cs.eval(a, values) * &r1cs.eval(b, values) == r1cs.eval(c, values)
+            }) {
+                pf2bv_search(r1cs, vars, checks, values, leaf);
+            }
+        }
+        values.remove(&vars[k]);
+    }
+
+    #[test]
+    fn pf2bv_exhaustive_small_primes() {
+        // p - 1 in binary: 10, 100, 110, 1010, 1100, 10000, 11100, 11110
+        for p in [3u64, 5, 7, 11, 13, 17, 29, 31] {
+            let field_bits = 64 - p.leading_zeros() as usize;
+            for n in 1..=field_bits + 2 {
+                pf2bv_exhaustive(p, n);
+            }
+        }
     }
 
     fn add_test_instance(args: &[u64], res: u64, bits: usize) {
